@@ -41,16 +41,16 @@ public sealed class QuarantineBrowser(SweepSession session)
         var outcomes = new List<RestoreOutcome>();
         foreach (string id in ids)
         {
-            if (!session.TryResolveQuarantineId(id, out string folder, out int slot))
+            if (!session.TryResolveQuarantineId(id, out var identity))
             {
                 outcomes.Add(new(id, false, $"Unknown quarantine id \"{id}\". Use ids from list_quarantine."));
                 continue;
             }
-            var batch = batches.FirstOrDefault(b => PathUtil.AreSame(b.Folder, folder));
-            var entry = batch?.Entries.FirstOrDefault(e => e.Slot == slot);
-            if (batch is null || entry is null)
+            var batch = batches.FirstOrDefault(b => PathUtil.AreSame(b.Folder, identity.Folder));
+            var entry = batch?.Entries.FirstOrDefault(e => e.Slot == identity.Slot);
+            if (batch is null || entry is null || QuarantineIdentity.From(batch, entry) != identity)
             {
-                outcomes.Add(new(id, false, "It's no longer in the quarantine folder."));
+                outcomes.Add(new(id, false, "It's no longer in the quarantine folder or its record changed. Use list_quarantine again."));
                 continue;
             }
 
@@ -64,10 +64,9 @@ public sealed class QuarantineBrowser(SweepSession session)
     private QuarantineListing Listing(QuarantineBatch batch, QuarantineEntry e)
     {
         bool inQuarantine = QuarantineRestorer.IsInQuarantine(batch, e);
-        string state = e.State == QuarantineState.Quarantined ? "In quarantine"
-            : inQuarantine ? "In quarantine (move was interrupted)"
-            : "Interrupted before moving: still in its original place";
-        return new QuarantineListing(session.QuarantineIdFor(batch.Folder, e.Slot), e.OriginalPath, e.IsDirectory, e.SizeBytes,
+        string state = !inQuarantine ? "Missing or unverifiable"
+            : e.State == QuarantineState.Quarantined ? "In quarantine" : "In quarantine (move was interrupted)";
+        return new QuarantineListing(session.QuarantineIdFor(QuarantineIdentity.From(batch, e)), e.OriginalPath, e.IsDirectory, e.SizeBytes,
             PathUtil.FormatBytes(e.SizeBytes), e.QuarantinedUtc, state, inQuarantine);
     }
 }

@@ -6,6 +6,7 @@
  */
 
 using System.Diagnostics.CodeAnalysis;
+using DiskSweep.Core.Cleanup;
 using DiskSweep.Core.IO;
 using DiskSweep.Core.Models;
 using DiskSweep.Core.Safety;
@@ -13,6 +14,15 @@ using DiskSweep.Core.Scanning;
 using ModelContextProtocol;
 
 namespace DiskSweep.Mcp;
+
+// A changed journal must not redirect an outstanding restore id.
+internal readonly record struct QuarantineIdentity(string Folder, int Slot, string OriginalPath, string StoredPath,
+    bool IsDirectory, long Size, DateTime QuarantinedUtc)
+{
+    public static QuarantineIdentity From(QuarantineBatch batch, QuarantineEntry entry) =>
+        new(batch.Folder, entry.Slot, entry.OriginalPath, entry.StoredRelativePath, entry.IsDirectory,
+            entry.SizeBytes, entry.QuarantinedUtc);
+}
 
 /// <summary>One finished scan. <see cref="Items"/> holds only what is in scope; an item's id is its index there.</summary>
 /// <param name="Folder">The folder the scan was narrowed to, or null for the whole drive.</param>
@@ -44,8 +54,8 @@ public sealed class SweepSession(SweepEnvironment env)
 {
     private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly object _gate = new();
-    private readonly Dictionary<string, (string BatchFolder, int Slot)> _quarantineIds = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<(string, int), string> _quarantineIdsByEntry = [];
+    private readonly Dictionary<string, QuarantineIdentity> _quarantineIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<QuarantineIdentity, string> _quarantineIdsByEntry = [];
     private ScanSnapshot? _latest;
 
     public SweepEnvironment Env { get; } = env;
@@ -131,26 +141,23 @@ public sealed class SweepSession(SweepEnvironment env)
             : null;
 
     /// <summary>A stable id for a quarantine entry within this session ("q1", "q2"…).</summary>
-    internal string QuarantineIdFor(string batchFolder, int slot)
+    internal string QuarantineIdFor(QuarantineIdentity key)
     {
         lock (_gate)
         {
-            var key = (batchFolder.ToUpperInvariant(), slot);
             if (_quarantineIdsByEntry.TryGetValue(key, out string? id)) return id;
             id = $"q{_quarantineIds.Count + 1}";
-            _quarantineIds[id] = (batchFolder, slot);
+            _quarantineIds[id] = key;
             _quarantineIdsByEntry[key] = id;
             return id;
         }
     }
 
-    internal bool TryResolveQuarantineId(string id, out string batchFolder, out int slot)
+    internal bool TryResolveQuarantineId(string id, out QuarantineIdentity identity)
     {
         lock (_gate)
         {
-            bool found = _quarantineIds.TryGetValue((id ?? "").Trim(), out var entry);
-            (batchFolder, slot) = entry;
-            return found;
+            return _quarantineIds.TryGetValue(id, out identity);
         }
     }
 

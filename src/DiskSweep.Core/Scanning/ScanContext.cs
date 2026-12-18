@@ -97,6 +97,24 @@ public sealed class ScanContext
         get { lock (_gate) return _items.Count; }
     }
 
+    /// <summary>Explicit scan roots have no parent listing to filter out links and cloud folders.</summary>
+    public bool CanScanRoot(string root)
+    {
+        if (!PathNormalizer.TryNormalize(root, out var path, out string error))
+        {
+            Skips.Add(root, error);
+            return false;
+        }
+        if (Guard.ProtectedSubtreeReason(path) is { } reason)
+        {
+            Skips.Add(path, reason);
+            return false;
+        }
+        var verdict = Guard.CheckFileSystem(path);
+        if (!verdict.IsAllowed) Skips.Add(path, verdict.Reason);
+        return verdict.IsAllowed;
+    }
+
     /// <summary>Skips (and logs) a link or a cloud file/folder. Links are never followed.</summary>
     public bool SkipIfLinkOrCloud(in FsEntry entry)
     {

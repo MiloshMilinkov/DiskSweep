@@ -44,6 +44,16 @@ public sealed class ProposeCleanupTests : IDisposable
     }
 
     [Fact]
+    public async Task Unknown_risk_levels_are_never_planned()
+    {
+        var item = _bed.AddFile("unknown.tmp", (RiskLevel)999);
+        await _bed.ScanAsync();
+        var result = Planner.Propose([_bed.Id(item)]);
+        Assert.Null(result.PlanId);
+        Assert.Single(result.Refused);
+    }
+
+    [Fact]
     public async Task Programs_and_registry_keys_are_refused()
     {
         var program = _bed.Add(new ScanItem

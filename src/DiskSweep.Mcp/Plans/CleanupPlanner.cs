@@ -30,7 +30,7 @@ public sealed class CleanupPlanner(SweepSession session, PlanStore plans)
         var accepted = new List<(PlanEntry Entry, string Path)>();
         var refused = new List<Refusal>();
         var seen = new HashSet<string>(); // canonical ids, so "3-17" and "3-017" count once
-        Core.Safety.SafetyGuard? planGuard = null;
+        var scan = session.Latest;
         CleanupService? service = null;
         long total = 0;
         bool capReached = false;
@@ -49,6 +49,7 @@ public sealed class CleanupPlanner(SweepSession session, PlanStore plans)
             var guard = found.Scan.Result.Guard;
             capReached |= accepted.Count >= limits.MaxItems;
             string? why = session.StaleReason(found.Scan)
+                ?? (!ReferenceEquals(found.Scan, scan) ? "The scan changed during planning. Use the latest results." : null)
                 ?? PlanItemRule.WhyNot(item)
                 ?? (capReached ? capReason : null)
                 ?? Overlap(found.Path, accepted)
@@ -59,16 +60,15 @@ public sealed class CleanupPlanner(SweepSession session, PlanStore plans)
                 continue;
             }
 
-            // TryGetItem only finds items of the latest scan, so one guard (and one service) serves the whole plan.
-            planGuard ??= guard!;
-            service ??= session.Env.NewCleanupService(planGuard);
-            var preflight = service.Preflight(item);
+            service ??= session.Env.NewCleanupService(guard!);
+            var preflight = service.Preflight(item, token);
+            token.ThrowIfCancellationRequested();
             if (!preflight.CanMove)
             {
                 refused.Add(new(found.Id, item.Path, preflight.Refusal!));
                 continue;
             }
-            if (total + preflight.SizeBytes > limits.MaxBytes)
+            if (preflight.SizeBytes > limits.MaxBytes - total)
             {
                 capReached = true;
                 refused.Add(new(found.Id, item.Path, capReason));
@@ -79,10 +79,15 @@ public sealed class CleanupPlanner(SweepSession session, PlanStore plans)
             total += preflight.SizeBytes;
         }
 
+        if (accepted.Count > 0 && (!ReferenceEquals(session.Latest, scan) || session.StaleReason(scan!) is not null))
+        {
+            refused.AddRange(accepted.Select(a => new Refusal(a.Entry.ItemId, a.Path, "The scan changed or expired during planning. Scan again.")));
+            accepted.Clear();
+        }
         if (accepted.Count == 0)
             return new ProposalResult(null, null, [], 0, PathUtil.FormatBytes(0), refused, "No plan was made; nothing will move.");
 
-        var plan = plans.Issue(planGuard!, accepted.Select(a => a.Entry).ToList());
+        var plan = plans.Issue(scan!.Result.Guard!, accepted.Select(a => a.Entry).ToList());
         session.Env.Log.Info($"MCP: plan {plan.Id}: {plan.Entries.Count} item(s), {PathUtil.FormatBytes(plan.TotalBytes)}; {refused.Count} refused.");
         return new ProposalResult(plan.Id, plan.ExpiresAt,
             plan.Entries.Select(e => new PlannedItem(e.ItemId, e.Item.Path, e.Item.Kind.ToString(), e.Item.Risk.ToString(), e.SizeBytes)).ToList(),

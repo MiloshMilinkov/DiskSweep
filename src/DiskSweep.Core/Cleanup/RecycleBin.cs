@@ -31,7 +31,7 @@ public static class RecycleBinPolicy
         long driveTotalBytes, long binUsedBytes, long itemBytes)
     {
         if (pathLength > MaxPathLength)
-            return "The path is longer than 260 characters, which the Recycle Bin can't take.";
+            return "The path has 260 or more characters, which the Recycle Bin can't take.";
         if (driveType != DriveType.Fixed)
             return "This drive has no Recycle Bin (removable or network drive).";
         if (nukeOnDelete)
@@ -39,10 +39,12 @@ public static class RecycleBinPolicy
 
         // Windows doesn't always record a limit; assume the smallest default (5% of the drive) to stay on the safe side.
         long limit = capacityBytes ?? driveTotalBytes / 20;
+        if (limit <= 0 || itemBytes < 0 || binUsedBytes < 0)
+            return "The item size or Recycle Bin capacity couldn't be verified.";
         if (itemBytes > limit)
             return $"Bigger than the Recycle Bin's size limit on this drive ({PathUtil.FormatBytes(limit)}).";
         // When the Bin is full, Windows makes room by permanently deleting its oldest items (possibly ones this run just moved).
-        if (binUsedBytes + itemBytes > limit)
+        if (binUsedBytes > limit - itemBytes)
             return $"The Recycle Bin on this drive is too full ({PathUtil.FormatBytes(binUsedBytes)} of {PathUtil.FormatBytes(limit)}): " +
                    "Windows would permanently delete older items to make room. Empty the Bin or use quarantine.";
         return null;

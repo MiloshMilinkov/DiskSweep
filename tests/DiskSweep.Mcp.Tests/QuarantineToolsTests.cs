@@ -1,3 +1,4 @@
+using DiskSweep.Core.Cleanup;
 using DiskSweep.Core.Models;
 using ModelContextProtocol;
 
@@ -72,6 +73,22 @@ public sealed class QuarantineToolsTests : IDisposable
         Assert.Contains("no longer in the quarantine folder", again[0].Detail);
         Assert.False(again[1].Restored);
         Assert.Contains("Unknown quarantine id", again[1].Detail);
+    }
+
+    [Fact]
+    public async Task A_changed_journal_cannot_redirect_an_issued_restore_id()
+    {
+        var (a, _) = await QuarantineTwoFilesAsync();
+        string id = Browser.List().Single(e => CameFrom(e, a)).Id;
+        var batch = Assert.Single(QuarantineStore.LoadAll([_bed.QuarantineRoot]));
+        var entry = batch.Entries.First();
+        entry.OriginalPath = Path.Join(_bed.Tree.Root, "another", "a.tmp");
+        batch.Record(entry);
+
+        Assert.False(Assert.Single(Browser.Restore([id])).Restored);
+        Assert.False(File.Exists(entry.OriginalPath));
+        Assert.True(File.Exists(batch.PathOf(entry)));
+        Assert.DoesNotContain(Browser.List(), e => e.Id == id);
     }
 
     [Fact]

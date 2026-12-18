@@ -27,7 +27,7 @@ public partial class App : Application
     {
         Log.Error("Unexpected error in the window", e.Exception);
         MessageBox.Show(
-            $"Something went wrong: {e.Exception.Message}\n\nNothing on your disk was changed. Details are in the log:\n{Log.FilePath}",
+            $"Something went wrong: {e.Exception.Message}\n\nCheck the log before retrying. Some actions may have completed.\n{Log.FilePath}",
             "DiskSweep", MessageBoxButton.OK, MessageBoxImage.Error);
         e.Handled = true;
     }

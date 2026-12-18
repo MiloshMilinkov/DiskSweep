@@ -30,10 +30,10 @@ public sealed partial class QuarantineEntryViewModel : ObservableObject
     public string SizeText => PathUtil.FormatBytes(Entry.SizeBytes);
     public DateTime WhenSort => Entry.QuarantinedUtc;
     public string WhenText => Entry.QuarantinedUtc.ToLocalTime().ToString("g");
-    public string StateText => Entry.State switch
+    public string StateText => !CanAct ? "Missing or unverifiable" : Entry.State switch
     {
         QuarantineState.Quarantined => "In quarantine",
-        QuarantineState.Pending => CanAct ? "In quarantine (move was interrupted)" : "Interrupted before moving: still in its original place",
+        QuarantineState.Pending => "In quarantine (move was interrupted)",
         _ => Entry.State.ToString(),
     };
 }
@@ -41,8 +41,6 @@ public sealed partial class QuarantineEntryViewModel : ObservableObject
 /// <summary>The Restore view: everything DiskSweep has put in quarantine, on every drive.</summary>
 public sealed partial class QuarantineViewModel : ObservableObject
 {
-    private readonly QuarantineRestorer _restorer = new(App.Log);
-
     public BulkObservableCollection<QuarantineEntryViewModel> Entries { get; } = [];
 
     [ObservableProperty]
@@ -50,6 +48,7 @@ public sealed partial class QuarantineViewModel : ObservableObject
     private QuarantineEntryViewModel? _selectedEntry;
 
     [ObservableProperty] private string _statusText = "";
+    [ObservableProperty] private bool _isBusy;
 
     public bool IsEmpty => Entries.Count == 0;
 
@@ -69,15 +68,17 @@ public sealed partial class QuarantineViewModel : ObservableObject
 
     [RelayCommand]
     private Task RestoreSelectedAsync() =>
-        RunOnSelectedAsync("Restored", vm => _restorer.Restore(vm.Batch, vm.Entry), confirm: null);
+        RunOnSelectedAsync("Restored", "Restoring", new QuarantineRestorer(App.Log).Restore, confirm: null);
 
     [RelayCommand]
     private Task RecycleSelectedAsync() =>
-        RunOnSelectedAsync("Moved to the Recycle Bin", vm => _restorer.SendToRecycleBin(vm.Batch, vm.Entry),
+        RunOnSelectedAsync("Moved to the Recycle Bin", "Moving to the Recycle Bin", new QuarantineRestorer(App.Log).SendToRecycleBin,
             confirm: n => $"Move {n} item(s) from quarantine to the Recycle Bin?\n\nItems the Recycle Bin can't take stay in quarantine.");
 
-    private async Task RunOnSelectedAsync(string doneVerb, Func<QuarantineEntryViewModel, string?> action, Func<int, string>? confirm)
+    private async Task RunOnSelectedAsync(string doneVerb, string activity,
+        Func<QuarantineBatch, QuarantineEntry, string?> action, Func<int, string>? confirm)
     {
+        if (IsBusy) return;
         var chosen = Entries.Where(e => e.IsSelected && e.CanAct).ToList();
         if (chosen.Count == 0)
         {
@@ -88,27 +89,39 @@ public sealed partial class QuarantineViewModel : ObservableObject
             MessageBox.Show(confirm(chosen.Count), "DiskSweep", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
 
-        var errors = await Task.Run(() => chosen
-            .Select(vm => action(vm) is { } error ? $"{vm.Name}: {error}" : null)
-            .OfType<string>()
-            .ToList());
-
-        int done = chosen.Count - errors.Count;
-        Load();
-        StatusText = errors.Count == 0
-            ? $"{doneVerb} {done} item(s)."
-            : $"{doneVerb} {done} item(s). {errors.Count} couldn't be done:\n" + string.Join("\n", errors.Take(8)) +
-              (errors.Count > 8 ? $"\n…and {errors.Count - 8} more (see the log)." : "");
+        IsBusy = true;
+        StatusText = $"{activity} ({chosen.Count:N0} items)…";
+        try
+        {
+            var errors = await Task.Run(() =>
+            {
+                var failures = new List<string>();
+                foreach (var vm in chosen)
+                {
+                    if (action(vm.Batch, vm.Entry) is not { } error) continue;
+                    failures.Add($"{vm.Name}: {error}");
+                    App.Log.Warn($"{vm.Entry.OriginalPath}: {error}");
+                }
+                return failures;
+            });
+            Load();
+            StatusText = $"{doneVerb} {chosen.Count - errors.Count:N0} item(s).";
+            if (errors.Count > 0)
+                StatusText += $" {errors.Count:N0} failed.\n" + string.Join("\n", errors.Take(8)) +
+                    (errors.Count > 8 ? $"\n…and {errors.Count - 8} more (see the log)." : "");
+        }
+        finally { IsBusy = false; }
     }
 
-    private bool CanOpenFolder() => SelectedEntry is not null;
+    private bool CanOpenFolder() => SelectedEntry?.CanAct == true;
 
     [RelayCommand(CanExecute = nameof(CanOpenFolder))]
     private void OpenFolder()
     {
         if (SelectedEntry is null) return;
         string stored = SelectedEntry.Batch.PathOf(SelectedEntry.Entry);
-        if (FastDirectory.Exists(stored) == true) Explorer.Select(stored);
-        else Explorer.Open(SelectedEntry.Batch.Folder);
+        if (stored.Length > 0 && QuarantineRestorer.IsInQuarantine(SelectedEntry.Batch, SelectedEntry.Entry))
+            Explorer.Select(stored);
+        else StatusText = "The stored item is missing or can't be verified.";
     }
 }

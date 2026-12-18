@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using DiskSweep.Core.IO;
+using DiskSweep.Core.Logging;
 
 namespace DiskSweep.Core.Cleanup;
 
@@ -58,23 +59,35 @@ public sealed class QuarantineBatch
 
     internal static QuarantineBatch Create(string folder)
     {
+        if (FastDirectory.Exists(folder) != false) throw new IOException("The quarantine batch already exists or can't be checked.");
         Directory.CreateDirectory(folder);
         return new QuarantineBatch(folder, DateTime.UtcNow);
     }
+
+    internal static bool IsLocalItem(string path, bool directory)
+    {
+        return FastDirectory.GetAttributes(path, out _) is { } a &&
+            a.HasFlag(FileAttributes.Directory) == directory &&
+            !FileAttributeFlags.IsReparsePoint(a) && !FileAttributeFlags.IsCloudManaged(a);
+    }
+
+    private bool IsLocalBatch() =>
+        IsLocalItem(Path.GetDirectoryName(Folder)!, true) && IsLocalItem(Folder, true);
 
     internal static QuarantineBatch? Load(string folder)
     {
         string journal = Path.Combine(folder, JournalName);
         try
         {
-            if (!File.Exists(journal)) return null;
+            if (!IsLocalItem(journal, false)) return null;
             var batch = new QuarantineBatch(folder, Directory.GetCreationTimeUtc(folder));
             foreach (string line in File.ReadLines(journal))
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 try
                 {
-                    if (JsonSerializer.Deserialize<QuarantineEntry>(line, JsonOptions) is { } entry)
+                    if (JsonSerializer.Deserialize<QuarantineEntry>(line, JsonOptions) is { } entry &&
+                        entry.SizeBytes >= 0 && ValidSlot(entry))
                     {
                         batch._entries[entry.Slot] = entry;
                         batch._lastSlot = Math.Max(batch._lastSlot, entry.Slot);
@@ -91,21 +104,34 @@ public sealed class QuarantineBatch
     }
 
     /// <summary>
-    /// Where the item is stored. The journal is an ordinary file anyone can edit, so a path that would leave the
-    /// batch folder (for example "..\..\Windows\x") is never trusted: an empty string comes back, which doesn't exist.
+    /// Only the original leaf inside this entry's own numbered slot is valid. Never expand environment
+    /// variables in file names or resolve a journal path through a replaced slot.
     /// </summary>
     public string PathOf(QuarantineEntry entry)
     {
-        string full = PathUtil.NormalizeLoose(Path.Join(Folder, entry.StoredRelativePath)) ?? "";
-        string folder = PathUtil.NormalizeLoose(Folder) ?? Folder;
-        return PathUtil.IsStrictlyUnder(full, folder) ? full : "";
+        if (!ValidSlot(entry) || !IsLocalBatch() || !IsLocalItem(Path.Join(Folder, entry.Slot.ToString()), true))
+            return "";
+        return Path.Join(Folder, entry.StoredRelativePath);
+    }
+
+    private static bool ValidSlot(QuarantineEntry entry)
+    {
+        if (entry.Slot <= 0 || string.IsNullOrWhiteSpace(entry.OriginalPath) ||
+            !PathUtil.IsDrivePath(entry.OriginalPath) || entry.OriginalPath.Contains('\0')) return false;
+        string leaf = Path.GetFileName(entry.OriginalPath);
+        return leaf.Length > 0 && !leaf.EndsWith('.') && !leaf.EndsWith(' ') &&
+            leaf.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+            entry.StoredRelativePath == Path.Join(entry.Slot.ToString(), leaf);
     }
 
     /// <summary>Reserves a slot for <paramref name="originalPath"/> and records it as Pending before anything moves.</summary>
     internal QuarantineEntry Reserve(string originalPath, bool isDirectory, long size)
     {
         int slot = ++_lastSlot;
-        Directory.CreateDirectory(Path.Join(Folder, slot.ToString()));
+        string slotFolder = Path.Join(Folder, slot.ToString());
+        if (!IsLocalBatch() || FastDirectory.Exists(slotFolder) != false)
+            throw new IOException("The quarantine batch or its next slot has changed.");
+        Directory.CreateDirectory(slotFolder);
         var entry = new QuarantineEntry
         {
             Slot = slot,
@@ -116,6 +142,7 @@ public sealed class QuarantineBatch
             QuarantinedUtc = DateTime.UtcNow,
             State = QuarantineState.Pending,
         };
+        if (PathOf(entry).Length == 0) throw new IOException("The quarantine slot can't be verified.");
         _entries[slot] = entry;
         Record(entry);
         return entry;
@@ -125,9 +152,28 @@ public sealed class QuarantineBatch
     public void Record(QuarantineEntry entry)
     {
         byte[] line = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entry, JsonOptions) + "\n");
-        using var stream = new FileStream(Path.Combine(Folder, JournalName), FileMode.Append, FileAccess.Write, FileShare.Read);
+        string journal = Path.Combine(Folder, JournalName);
+        if (!IsLocalBatch() || (FastDirectory.Exists(journal) != false && !IsLocalItem(journal, false)))
+            throw new IOException("The quarantine journal can't be verified.");
+        using var stream = new FileStream(journal, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        // A crash can leave a partial JSON line. Keep the next state on a separate line.
+        if (stream.Length > 0)
+        {
+            stream.Seek(-1, SeekOrigin.End);
+            if (stream.ReadByte() != '\n') stream.WriteByte((byte)'\n');
+        }
         stream.Write(line);
-        stream.Flush();
+        stream.Flush(flushToDisk: true);
+    }
+
+    internal void RecordCompletedMove(QuarantineEntry entry, QuarantineState state, IActionLog log)
+    {
+        entry.SetState(state);
+        try { Record(entry); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log.Error($"Move completed ({state}) but the journal couldn't be updated for {entry.OriginalPath}", ex);
+        }
     }
 
     /// <summary>Removes the item's numbered sub-folder once it's empty (never anything with content in it).</summary>
@@ -135,7 +181,7 @@ public sealed class QuarantineBatch
     {
         string slot = Path.Join(Folder, entry.Slot.ToString());
         var children = new List<FsEntry>();
-        if (FastDirectory.GetAttributes(slot, out _) is { } a && !FileAttributeFlags.IsReparsePoint(a) &&
+        if (IsLocalBatch() && IsLocalItem(slot, true) &&
             FastDirectory.TryList(slot, children, out _) && children.Count == 0)
         {
             try { Directory.Delete(slot); }
@@ -165,12 +211,16 @@ public sealed class QuarantineStore
         if (_openBatches.TryGetValue(root, out var batch)) return batch;
 
         // Never write through a link: if the quarantine folder was replaced by a junction, items would land elsewhere.
-        if (FastDirectory.GetAttributes(root, out _) is { } a && (FileAttributeFlags.IsReparsePoint(a) || FileAttributeFlags.IsCloudManaged(a)))
+        if (FastDirectory.Exists(root) != false && !QuarantineBatch.IsLocalItem(root, true))
             throw new IOException($"{root} is a link or a cloud folder, so DiskSweep won't put anything in it.");
 
         Directory.CreateDirectory(root);
         string readMe = Path.Combine(root, "README.txt");
-        if (FastDirectory.Exists(readMe) == false) File.WriteAllText(readMe, ReadMe);
+        if (FastDirectory.Exists(readMe) == false)
+        {
+            using var stream = new FileStream(readMe, FileMode.CreateNew, FileAccess.Write);
+            stream.Write(Encoding.UTF8.GetBytes(ReadMe));
+        }
 
         string folder = Path.Combine(root, $"{DateTime.Now:yyyy-MM-dd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}");
         batch = QuarantineBatch.Create(folder);
@@ -185,9 +235,9 @@ public sealed class QuarantineStore
         var folders = new List<FsEntry>();
         foreach (string root in roots.Distinct(PathUtil.Comparer))
         {
-            if (FastDirectory.GetAttributes(root, out _) is not { } a || FileAttributeFlags.IsReparsePoint(a)) continue;
+            if (!QuarantineBatch.IsLocalItem(root, true)) continue;
             if (!FastDirectory.TryList(root, folders, out _)) continue;
-            foreach (var folder in folders.Where(f => f.IsDirectory && !f.IsReparsePoint))
+            foreach (var folder in folders.Where(f => f.IsDirectory && !f.IsReparsePoint && !f.IsCloudPlaceholder))
                 if (QuarantineBatch.Load(folder.FullPath) is { } batch) batches.Add(batch);
         }
         return batches.OrderByDescending(b => b.CreatedUtc).ToList();

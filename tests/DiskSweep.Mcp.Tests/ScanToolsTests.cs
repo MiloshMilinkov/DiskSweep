@@ -190,6 +190,17 @@ public sealed class ScanToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task Explain_refuses_files_larger_than_a_whole_plan()
+    {
+        _bed.Limits = new PlanLimits { MaxBytes = 2 };
+        var item = _bed.AddFile("big.tmp", content: "123");
+        await _bed.ScanAsync();
+        var result = Tools.ExplainItem(_bed.Id(item));
+        Assert.False(result.CanBePlanned);
+        Assert.Contains("plan limit", Assert.Single(result.Checks, c => !c.Passed).Detail);
+    }
+
+    [Fact]
     public async Task Explain_shows_the_safety_guard_refusing_an_excluded_path()
     {
         var item = _bed.AddFile("mine.tmp");

@@ -20,6 +20,8 @@ public sealed class EmptyFolderScanner : IScanner
         public int Next;
         public bool HasContent;
         public bool HiddenOrSystem;
+        public int FolderCount = 1;
+        public DateTime Newest;
         /// <summary>A parent holds program files (.exe, .dll…), so this is probably inside an application's folder.</summary>
         public bool InProgramFolder;
         /// <summary>This folder itself holds program files. Worked out once, when its listing is read.</summary>
@@ -38,6 +40,7 @@ public sealed class EmptyFolderScanner : IScanner
 
     internal void ScanTree(ScanContext ctx, string root)
     {
+        if (!ctx.CanScanRoot(root)) return;
         var threshold = ctx.NowUtc.AddDays(-ctx.Options.EmptyFolderMinAgeDays);
         long usedBytes = Math.Max(1, ctx.Request.Drive.UsedBytes);
         long bytesSeen = 0;
@@ -101,6 +104,7 @@ public sealed class EmptyFolderScanner : IScanner
                 stack.Push(new Frame
                 {
                     Self = e,
+                    Newest = e.NewestChangeUtc,
                     Children = children,
                     HiddenOrSystem = e.IsHiddenOrSystem,
                     InProgramFolder = frame.InProgramFolder || frame.HoldsPrograms,
@@ -122,6 +126,12 @@ public sealed class EmptyFolderScanner : IScanner
             var parent = stack.Peek();
             if (eligible)
             {
+                // Roll up the empty tree while unwinding, without a second recursive walk.
+                parent.FolderCount += frame.FolderCount;
+                parent.HiddenOrSystem |= frame.HiddenOrSystem;
+                if (frame.Newest > parent.Newest) parent.Newest = frame.Newest;
+                frame.EligibleChildren.Clear();
+                frame.Children.Clear();
                 parent.EligibleChildren.Add(frame);
             }
             else
@@ -134,7 +144,8 @@ public sealed class EmptyFolderScanner : IScanner
 
     private static void Report(ScanContext ctx, Frame f)
     {
-        var (folders, hiddenOrSystem, newest) = Count(f);
+        ctx.Token.ThrowIfCancellationRequested();
+        int folders = f.FolderCount;
         string path = f.Self.FullPath;
 
         var verdict = ctx.Guard.Check(path);
@@ -151,7 +162,7 @@ public sealed class EmptyFolderScanner : IScanner
         };
 
         RiskLevel risk = RiskLevel.Safe;
-        if (hiddenOrSystem)
+        if (f.HiddenOrSystem)
         {
             risk = RiskLevel.Review;
             evidence.Add("Review: it (or a folder inside it) is marked hidden or system.");
@@ -184,24 +195,10 @@ public sealed class EmptyFolderScanner : IScanner
             Path = path,
             DisplayName = f.Self.Name,
             SizeBytes = 0,
-            LastModifiedUtc = newest, // newest change anywhere in the tree: the baseline cleanup re-checks against
+            LastModifiedUtc = f.Newest, // newest change anywhere in the tree: the baseline cleanup re-checks against
             Reason = folders == 1 ? "Empty folder" : $"Empty folder tree ({folders} folders)",
             Risk = risk,
             Evidence = evidence,
         });
-    }
-
-    /// <summary>Folders in the empty tree, whether any is hidden/system, and the newest change anywhere in it.</summary>
-    private static (int Folders, bool HiddenOrSystem, DateTime Newest) Count(Frame f)
-    {
-        var total = (Folders: 1, HiddenOrSystem: f.HiddenOrSystem, Newest: f.Self.NewestChangeUtc);
-        foreach (var c in f.EligibleChildren)
-        {
-            var child = Count(c);
-            total.Folders += child.Folders;
-            total.HiddenOrSystem |= child.HiddenOrSystem;
-            if (child.Newest > total.Newest) total.Newest = child.Newest;
-        }
-        return total;
     }
 }

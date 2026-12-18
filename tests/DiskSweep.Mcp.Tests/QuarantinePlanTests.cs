@@ -46,6 +46,25 @@ public sealed class QuarantinePlanTests : IDisposable
     }
 
     [Fact]
+    public async Task A_folder_that_grows_during_approval_cannot_exceed_the_plan()
+    {
+        _bed.Limits = new PlanLimits { MaxBytes = 2 };
+        string file = _bed.Tree.File(@"cache\data", "a");
+        var item = _bed.AddFolder("cache");
+        await _bed.ScanAsync();
+        var plan = Planner.Propose([_bed.Id(item)]);
+        _bed.Approval.OnShow = () =>
+        {
+            File.AppendAllText(file, "more");
+            File.SetLastWriteTimeUtc(file, item.LastModifiedUtc!.Value);
+        };
+        var result = Executor.Execute(plan.PlanId!, "client", CancellationToken.None);
+        Assert.Empty(result.Moved);
+        Assert.Contains("changed", Assert.Single(result.NotMoved).Reason);
+        Assert.True(File.Exists(file));
+    }
+
+    [Fact]
     public async Task Declined_plan_moves_nothing_and_is_used_up()
     {
         var (planId, a, b) = await PlanTwoFilesAsync();

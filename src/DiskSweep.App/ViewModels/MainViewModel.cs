@@ -76,7 +76,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsIdle), nameof(IsBusy), nameof(HasResults), nameof(CanEditOptions), nameof(BusyNote))]
-    [NotifyCanExecuteChangedFor(nameof(ScanCommand), nameof(CleanCommand), nameof(OpenQuarantineCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ScanCommand), nameof(CleanCommand), nameof(OpenQuarantineCommand), nameof(RestartAsAdministratorCommand))]
     private ScreenState _state = ScreenState.Idle;
 
     public bool IsIdle => State == ScreenState.Idle;
@@ -85,7 +85,7 @@ public sealed partial class MainViewModel : ObservableObject
     public bool HasResults => State == ScreenState.Results;
     public bool CanEditOptions => !IsBusy;
     public string BusyNote => State == ScreenState.Cleaning
-        ? "Items are moved, never deleted. Stop finishes the current item first."
+        ? "Stop cancels pending work. A move already in progress will finish."
         : "Read-only. Nothing is moved or deleted.";
 
     // ── Scanning ──────────────────────────────────────────────────────────
@@ -259,7 +259,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     // ── Other actions ─────────────────────────────────────────────────────
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanEditOptions))]
     private void RestartAsAdministrator()
     {
         string? exe = Environment.ProcessPath;

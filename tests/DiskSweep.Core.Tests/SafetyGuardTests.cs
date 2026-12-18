@@ -154,6 +154,25 @@ public class SafetyGuardTests
     }
 
     [Fact]
+    public void A_cloud_managed_parent_protects_ordinary_children()
+    {
+        var probe = new TestLayouts.FakeProbe().Set(@"D:\Sync", FileAttributes.Directory | FileAttributes.Offline);
+        Assert.False(TestLayouts.Guard(probe).Check(@"D:\Sync\cache\data.txt").IsAllowed);
+    }
+
+    [Theory]
+    [InlineData(".git")]
+    [InlineData("SysWOW64")]
+    public void A_folder_containing_protected_metadata_cannot_be_cleaned(string name)
+    {
+        using var tree = new TempTree();
+        string root = tree.Dir("cache");
+        tree.Dir(Path.Join("cache", name));
+        var stats = IO.FolderMeasure.Measure(root, CancellationToken.None);
+        Assert.NotNull(stats.FirstProtectedItem);
+    }
+
+    [Fact]
     public void Reparse_point_items_and_their_contents_are_blocked()
     {
         var probe = new TestLayouts.FakeProbe()

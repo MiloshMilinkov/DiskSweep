@@ -1,3 +1,5 @@
+using DiskSweep.Core.Safety;
+
 namespace DiskSweep.Core.IO;
 
 /// <param name="NewestChangeUtc">
@@ -13,9 +15,17 @@ public sealed record FolderStats(
     string? FirstReparsePoint,
     string? FirstCloudItem,
     string? FirstUnreadable,
-    bool Truncated)
+    bool Truncated,
+    string? FirstProtectedItem)
 {
     public bool IsFullyReadable => FirstUnreadable is null && !Truncated;
+
+    public string? MoveRefusal =>
+        FirstReparsePoint is not null ? $"It contains a junction, symbolic link or other reparse point: {FirstReparsePoint}" :
+        FirstCloudItem is not null ? $"It contains cloud files: {FirstCloudItem}" :
+        FirstProtectedItem is not null ? $"It contains a protected item: {FirstProtectedItem}" :
+        FirstUnreadable is not null ? $"Not everything inside can be read: {FirstUnreadable}" :
+        Truncated ? "It's too large to re-check completely." : null;
 }
 
 /// <summary>Walks a folder tree without following links and summarises it.</summary>
@@ -25,7 +35,7 @@ public static class FolderMeasure
     {
         long bytes = 0;
         int files = 0, folders = 0, executables = 0, seen = 0;
-        string? reparse = null, cloud = null, unreadable = null;
+        string? reparse = null, cloud = null, unreadable = null, protectedItem = null;
 
         // The folder's own times count too (renaming or emptying it changes its last-write time).
         var self = new DirectoryInfo(root);
@@ -42,6 +52,9 @@ public static class FolderMeasure
         {
             token.ThrowIfCancellationRequested();
             string dir = stack.Pop();
+            if (FastDirectory.GetAttributes(dir, out _) is not { } attributes) { unreadable ??= dir; continue; }
+            if (FileAttributeFlags.IsReparsePoint(attributes)) { reparse ??= dir; continue; }
+            if (FileAttributeFlags.IsCloudManaged(attributes)) { cloud ??= dir; continue; }
             if (!FastDirectory.TryList(dir, buffer, out int error))
             {
                 unreadable ??= $"{dir} ({FastDirectory.DescribeError(error)})";
@@ -50,6 +63,7 @@ public static class FolderMeasure
 
             foreach (var e in buffer)
             {
+                token.ThrowIfCancellationRequested();
                 if (++seen > maxEntries) { truncated = true; break; }
                 if (e.NewestChangeUtc > newest) newest = e.NewestChangeUtc;
 
@@ -58,7 +72,12 @@ public static class FolderMeasure
                     reparse ??= $"{e.FullPath} ({FileAttributeFlags.DescribeReparseTag(e.ReparseTag)})";
                     continue; // never followed
                 }
-                if (e.IsCloudPlaceholder) cloud ??= e.FullPath;
+                if (e.IsCloudPlaceholder) { cloud ??= e.FullPath; continue; }
+                if (SafetyGuard.ProtectedSegmentReason(e.Name) is not null)
+                {
+                    protectedItem ??= e.FullPath;
+                    continue;
+                }
 
                 if (e.IsDirectory)
                 {
@@ -68,7 +87,7 @@ public static class FolderMeasure
                 else
                 {
                     files++;
-                    bytes += e.Size;
+                    bytes = checked(bytes + e.Size);
                     if (FileKinds.IsExecutable(e.Name)) executables++;
                     onFile?.Invoke(e.FullPath);
                 }
@@ -76,6 +95,6 @@ public static class FolderMeasure
             if (truncated) break;
         }
 
-        return new FolderStats(bytes, files, folders, executables, newest, reparse, cloud, unreadable, truncated);
+        return new FolderStats(bytes, files, folders, executables, newest, reparse, cloud, unreadable, truncated, protectedItem);
     }
 }

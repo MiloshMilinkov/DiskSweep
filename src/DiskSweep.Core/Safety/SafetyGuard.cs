@@ -169,10 +169,7 @@ public sealed class SafetyGuard
         if (segments[0].Equals(AppPaths.QuarantineFolderName, PathUtil.Comparison))
             return "DiskSweep's quarantine folder. Use Quarantine in DiskSweep to restore items or move them to the Recycle Bin.";
         foreach (string s in segments)
-        {
-            if (Contains(SystemSegmentNames, s)) return "Windows system folder (System32, SysWOW64 or WinSxS).";
-            if (Contains(VersionControlNames, s)) return VersionControlReason;
-        }
+            if (ProtectedSegmentReason(s) is { } reason) return reason;
         if (!PathUtil.IsSameOrUnder(p, _windowsTemp) &&
             (PathUtil.IsSameOrUnder(p, _windows) || segments[0].Equals("Windows", PathUtil.Comparison)))
             return "Windows system folder.";
@@ -185,6 +182,11 @@ public sealed class SafetyGuard
     }
 
     public bool IsProtectedSubtree(string p) => ProtectedSubtreeReason(p) is not null;
+
+    // These names are protected anywhere, even when moving an otherwise ordinary ancestor.
+    internal static string? ProtectedSegmentReason(string name) =>
+        Contains(SystemSegmentNames, name) ? "Windows system folder (System32, SysWOW64 or WinSxS)." :
+        Contains(VersionControlNames, name) ? VersionControlReason : null;
 
     /// <summary>File-system checks: the item and every parent must exist, be readable and not be a link; cloud files are refused.</summary>
     public SafetyVerdict CheckFileSystem(string p)
@@ -204,6 +206,8 @@ public sealed class SafetyGuard
                 return SafetyVerdict.Blocked($"A parent folder can't be read: {parent}");
             if (FileAttributeFlags.IsReparsePoint(a.Value))
                 return SafetyVerdict.Blocked($"Sits inside a junction or symbolic link: {parent}");
+            if (FileAttributeFlags.IsCloudManaged(a.Value))
+                return SafetyVerdict.Blocked($"Sits inside a cloud-managed folder: {parent}");
         }
         return SafetyVerdict.Allowed;
     }
