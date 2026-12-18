@@ -74,7 +74,7 @@ public sealed class LeftoverScanner : IScanner
         foreach (var (path, kind, owner) in locations)
         {
             if (!ctx.IsOnDrive(path) || !seen.Add(path)) continue;
-            if (FastDirectory.Exists(path) == false) continue;
+            if (FastDirectory.Exists(path) == false || !ctx.CanScanRoot(path)) continue;
             if (!FastDirectory.TryList(path, buffer, out int error))
             {
                 bool otherUser = owner is { IsCurrentUser: false };
@@ -153,6 +153,11 @@ public sealed class LeftoverScanner : IScanner
         }
 
         var stats = FolderMeasure.Measure(path, ctx.Token);
+        if (stats.MoveRefusal is { } reason)
+        {
+            ctx.Skips.Add(path, reason);
+            return false;
+        }
         DateTime newest = stats.NewestChangeUtc; // includes the folder's own times
         int ageDays = ctx.AgeDays(newest);
 
@@ -168,18 +173,14 @@ public sealed class LeftoverScanner : IScanner
         if (ageDays < 180) confidence -= 15;
         if (stats.ExecutableCount > 0) confidence -= 10;
         if (gaps.Count > 0) confidence -= 10;
-        if (!stats.IsFullyReadable) confidence -= 10;
         confidence = Math.Clamp(confidence, 5, 95);
 
         evidence.Add($"Last change inside: {newest.ToLocalTime():d} ({ageDays} days ago).");
         evidence.Add($"{stats.FileCount:N0} files in {stats.FolderCount:N0} folders, {stats.ExecutableCount:N0} executable(s).");
-        if (stats.FirstUnreadable is not null) evidence.Add($"Not everything inside could be read: {stats.FirstUnreadable}");
-        if (stats.Truncated) evidence.Add("Very large folder: measuring stopped early, so size is a minimum.");
-        if (stats.FirstCloudItem is not null) evidence.Add($"Contains cloud files: {stats.FirstCloudItem}");
         foreach (string gap in gaps) evidence.Add($"Not fully checked: {gap}");
 
         // Leftovers are never Safe. Review needs high confidence and a complete check; everything else is Risky.
-        RiskLevel risk = confidence >= 70 && gaps.Count == 0 && stats.IsFullyReadable && stats.FirstCloudItem is null
+        RiskLevel risk = confidence >= 70 && gaps.Count == 0
             ? RiskLevel.Review
             : RiskLevel.Risky;
 
@@ -195,7 +196,6 @@ public sealed class LeftoverScanner : IScanner
             Risk = risk,
             Confidence = confidence,
             Evidence = evidence,
-            ContainsReparsePoint = stats.FirstReparsePoint,
         });
         return true;
     }

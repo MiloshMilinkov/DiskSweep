@@ -46,10 +46,11 @@ Made with the owner:
 
 Calls made during the build:
 
-- Right before every move, `CleanupService.CheckBeforeMove` re-runs the selection policy and safety guard, re-walks folders for links, cloud files and unreadable parts, refuses anything that changed since the scan (newer timestamp or different size; empty folders that gained files), and probes files for being open.
+- Before each move, `CleanupService.CheckBeforeMove` rechecks the selection policy and safety guard. It compares the measured size and newest timestamp with the scan and checks files inside folders for locks. A link, cloud item, protected system or version-control name, incomplete walk or unreadable entry blocks the entire folder. Stopping during the walk leaves that folder in place.
 - Restore never overwrites: if something exists at the original path, the item comes back as "name (restored)". It refuses when a parent folder on the way back is now a link or cloud folder, or the drive letter changed. Restoring and recycling from quarantine re-walk the item for links first.
 - The journal is an ordinary file anyone can edit, so it's never trusted: a stored path that leaves the batch folder is ignored, and restore refuses original locations inside Windows (except Windows\Temp) or any System32/SysWOW64/WinSxS folder.
 - An entry still marked Pending whose item is in the quarantine folder (the app stopped right after the move) can be restored like any other.
+- Recovery validates the quarantine root, batch, numbered slot and original filename. Restore and recycling recheck the stored type and size. An inaccessible slot is shown as missing or unverifiable. A failed journal append after a successful rename is logged separately, and a partial last line is separated from the next record.
 - Emptying quarantine means "Move to Recycle Bin" (with the same Bin checks). DiskSweep never deletes user items permanently.
 - The uninstall command is re-read from the registry right before launch and must match the scan. Unquoted paths use the longest existing `.exe` prefix; bare names (msiexec.exe) resolve only in System32. Uninstallers run one at a time; afterwards the registry entry is checked to report whether the program is gone.
 - Items that weren't cleaned are unticked and listed at the top of the Skipped tab with the reason.
@@ -77,6 +78,7 @@ Calls made during the build:
   - A plan is used up by its first `quarantine_plan` call, even when the person clicks No.
   - A plan never holds a folder together with something inside it.
 - **Plan timing.** A plan that expires, or whose call is cancelled while the dialog is open, moves nothing.
+- **Plan and restore identity.** A proposal uses one scan throughout. A restore ID is bound to the listed batch, slot, paths, type, size and quarantine time. If these change, the client must list quarantine again.
 - **The dialog shows the client's self-reported name**, flattened to one short line so it can't add misleading text.
 - **Folder scans** scan the whole drive and keep the items under the folder, so the scanners stay unchanged (about 15 s on C:).
 - **`NoForbiddenApisTests`** reads the compiled MCP assembly. It fails on any reference to `UninstallLauncher`, `RestorePoint`, `WindowsRecycleBin`, `Microsoft.Win32` (registry), `SendToRecycleBin` or any `Delete` member.

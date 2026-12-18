@@ -312,9 +312,89 @@ public class CleanupTests : IDisposable
         Assert.NotNull(restorer.Restore(batch, entry));
 
         entry.StoredRelativePath = Path.Join("1", "old.tmp");
-        entry.OriginalPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\evil.dll");
+        // Keep the slot's leaf valid so the Windows destination check itself is exercised.
+        entry.OriginalPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\old.tmp");
         Assert.NotNull(restorer.Restore(batch, entry));
         Assert.True(File.Exists(batch.PathOf(entry))); // still safely in quarantine
+    }
+
+    [Fact]
+    public void A_folder_with_a_locked_file_or_repository_is_never_moved()
+    {
+        string file = _tree.File(@"cache\data");
+        var item = FolderItem(_tree.Dir("cache"));
+        using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.False(Service().Preflight(item).CanMove);
+
+        _tree.Dir(@"cache\.git");
+        Assert.False(Service().Preflight(FolderItem(item.Path)).CanMove);
+    }
+
+    [Fact]
+    public void Replacing_a_loaded_slot_with_a_junction_blocks_both_actions()
+    {
+        string file = _tree.File("old.tmp");
+        Service().Run([FileItem(file)], CleanupDestination.Quarantine);
+        var batch = Assert.Single(QuarantineStore.LoadAll([QuarantineRoot]));
+        var entry = Assert.Single(batch.Entries);
+        string slot = Path.Join(batch.Folder, "1");
+        Directory.Move(slot, slot + "-saved");
+        string outside = _tree.File(@"outside\old.tmp");
+        _tree.Junction(slot, Path.GetDirectoryName(outside)!);
+
+        var bin = NewBin();
+        var restorer = new QuarantineRestorer(NullActionLog.Instance, bin);
+        Assert.NotNull(restorer.Restore(batch, entry));
+        Assert.NotNull(restorer.SendToRecycleBin(batch, entry));
+        Assert.Empty(bin.Sent);
+        Assert.True(File.Exists(outside));
+    }
+
+    [Fact]
+    public void Recycling_refuses_changed_size_and_type_and_other_slots()
+    {
+        var a = FileItem(_tree.File(@"a\old.tmp"));
+        var b = FileItem(_tree.File(@"b\old.tmp"));
+        Service().Run([a, b], CleanupDestination.Quarantine);
+        var batch = Assert.Single(QuarantineStore.LoadAll([QuarantineRoot]));
+        var entry = batch.Entries.First();
+        var bin = NewBin();
+        var restorer = new QuarantineRestorer(NullActionLog.Instance, bin);
+        entry.StoredRelativePath = batch.Entries.Last().StoredRelativePath;
+        Assert.NotNull(restorer.SendToRecycleBin(batch, entry));
+        entry.StoredRelativePath = @"1\old.tmp";
+        entry.IsDirectory = true;
+        Assert.NotNull(restorer.SendToRecycleBin(batch, entry));
+        entry.IsDirectory = false;
+        File.AppendAllText(batch.PathOf(entry), "more");
+        Assert.NotNull(restorer.SendToRecycleBin(batch, entry));
+        Assert.Empty(bin.Sent);
+    }
+
+    [Fact]
+    public void Restore_preserves_literal_percent_names_and_recovers_after_a_torn_line()
+    {
+        string file = _tree.File("%USERNAME%.tmp");
+        Service().Run([FileItem(file)], CleanupDestination.Quarantine);
+        var batch = Assert.Single(QuarantineStore.LoadAll([QuarantineRoot]));
+        File.AppendAllText(Path.Join(batch.Folder, QuarantineBatch.JournalName), "{\"Slot\":1");
+        Assert.Null(new QuarantineRestorer(NullActionLog.Instance, NewBin()).Restore(batch, Assert.Single(batch.Entries)));
+        Assert.True(File.Exists(file));
+        var reloaded = Assert.Single(QuarantineStore.LoadAll([QuarantineRoot]));
+        Assert.Equal(QuarantineState.Restored, Assert.Single(reloaded.Entries).State);
+    }
+
+    [Fact]
+    public void A_journal_failure_after_restore_does_not_report_the_move_as_failed()
+    {
+        string file = _tree.File("item.tmp");
+        Service().Run([FileItem(file)], CleanupDestination.Quarantine);
+        var batch = Assert.Single(QuarantineStore.LoadAll([QuarantineRoot]));
+        using var reader = File.OpenRead(Path.Join(batch.Folder, QuarantineBatch.JournalName));
+        var entry = Assert.Single(batch.Entries);
+        Assert.Null(new QuarantineRestorer(NullActionLog.Instance, NewBin()).Restore(batch, entry));
+        Assert.Equal(QuarantineState.Restored, entry.State);
+        Assert.True(File.Exists(file));
     }
 
     [Fact]
@@ -344,6 +424,17 @@ public class CleanupTests : IDisposable
     }
 
     [Fact]
+    public void Cancelled_preflight_leaves_the_folder_alone()
+    {
+        var folder = FolderItem(_tree.Dir("cache"));
+        var result = Service().Preflight(folder, new CancellationToken(canceled: true));
+        Assert.False(result.CanMove);
+        Assert.Contains("cancelled", result.Refusal);
+        Assert.True(Directory.Exists(folder.Path));
+        Assert.False(Directory.Exists(QuarantineRoot));
+    }
+
+    [Fact]
     public void Stopping_leaves_the_remaining_items_alone()
     {
         string a = _tree.File("a.tmp", "x");
@@ -359,6 +450,8 @@ public class CleanupTests : IDisposable
     }
 
     [Theory]
+    [InlineData(50, DriveType.Fixed, false, long.MaxValue, 0L, long.MaxValue - 1, 10L, true)]
+    [InlineData(50, DriveType.Fixed, false, 100L, 0L, 0L, -1L, true)]
     [InlineData(300, DriveType.Fixed, false, 1_000_000L, 0L, 0L, 10L, true)]          // path too long
     [InlineData(50, DriveType.Removable, false, 1_000_000L, 0L, 0L, 10L, true)]       // removable: no Bin
     [InlineData(50, DriveType.Fixed, true, 1_000_000L, 0L, 0L, 10L, true)]            // Bin deletes immediately

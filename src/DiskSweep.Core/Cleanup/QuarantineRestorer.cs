@@ -1,5 +1,6 @@
 using DiskSweep.Core.IO;
 using DiskSweep.Core.Logging;
+using DiskSweep.Core.Safety;
 
 namespace DiskSweep.Core.Cleanup;
 
@@ -20,20 +21,22 @@ public sealed class QuarantineRestorer
     {
         if (WhyNotActionable(batch, entry, out string stored) is { } notActionable) return notActionable;
 
-        if (PathUtil.NormalizeLoose(entry.OriginalPath) is not { } original || original.Length <= 3)
+        if (!PathNormalizer.TryNormalize(entry.OriginalPath, out string original, out _) || original.Length <= 3 ||
+            !PathUtil.AreSame(original, entry.OriginalPath))
             return "The original location isn't a valid path.";
         if (!PathUtil.IsOnDrive(original, batch.Folder))
             return $"It came from another drive letter ({PathUtil.DriveRoot(original)}). Move it back by hand from {stored}.";
         // The journal is an ordinary file, so its "original location" is never trusted to point into Windows itself.
         if (WhyNotRestoreTarget(original) is { } badTarget) return badTarget;
+        if (PathUtil.IsSameOrUnder(original, Path.GetDirectoryName(batch.Folder)!))
+            return "The recorded original location is inside quarantine.";
 
         // Never restore through a link: a junction put in place of a parent folder would send the item somewhere else.
         string parent = PathUtil.Parent(original) ?? PathUtil.DriveRoot(original);
         for (string? folder = parent; folder is not null && folder.Length > 3; folder = PathUtil.Parent(folder))
         {
-            if (FastDirectory.GetAttributes(folder, out _) is { } a &&
-                (FileAttributeFlags.IsReparsePoint(a) || FileAttributeFlags.IsCloudManaged(a)))
-                return $"A folder on the way back is now a link or a cloud folder: {folder}. Move it back by hand from {stored}.";
+            if (FastDirectory.Exists(folder) != false && !QuarantineBatch.IsLocalItem(folder, true))
+                return $"A folder on the way back is a link, cloud folder or unreadable: {folder}. Move it back by hand from {stored}.";
         }
 
         try
@@ -46,7 +49,7 @@ public sealed class QuarantineRestorer
             _log.Info($"Restored from quarantine: {stored} → {target}");
             return null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             _log.Error($"Restore failed: {stored}", ex);
             return $"Couldn't move it back: {ex.Message}";
@@ -71,10 +74,10 @@ public sealed class QuarantineRestorer
         string windows = PathUtil.NormalizeLoose(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\Windows";
         if (PathUtil.IsSameOrUnder(original, windows) && !PathUtil.IsStrictlyUnder(original, Path.Join(windows, "Temp")))
             return "Its recorded original location is inside Windows. DiskSweep never restores into Windows; move it by hand if you're sure.";
-        if (PathUtil.Segments(original).Any(s => s.Equals("System32", PathUtil.Comparison) ||
-                                                  s.Equals("SysWOW64", PathUtil.Comparison) ||
-                                                  s.Equals("WinSxS", PathUtil.Comparison)))
-            return "Its recorded original location is a Windows system folder. Move it by hand if you're sure.";
+        var segments = PathUtil.Segments(original);
+        if (SafetyGuard.RootProtectedNames.Contains(segments[0], PathUtil.Comparer) ||
+            segments.Any(s => SafetyGuard.ProtectedSegmentReason(s) is not null))
+            return "Its recorded original location is protected. Move it by hand if you're sure.";
         return null;
     }
 
@@ -83,39 +86,56 @@ public sealed class QuarantineRestorer
     /// but whose journal line didn't (a crash right after the move).
     /// </summary>
     public static bool IsInQuarantine(QuarantineBatch batch, QuarantineEntry entry) =>
-        entry.State is QuarantineState.Quarantined or QuarantineState.Pending && FastDirectory.Exists(batch.PathOf(entry)) == true;
+        IsStored(batch.PathOf(entry), entry);
+
+    private static bool IsStored(string stored, QuarantineEntry entry) =>
+        entry.State is QuarantineState.Quarantined or QuarantineState.Pending &&
+        stored.Length > 0 && QuarantineBatch.IsLocalItem(stored, entry.IsDirectory);
 
     private static string? WhyNotActionable(QuarantineBatch batch, QuarantineEntry entry, out string stored)
     {
         stored = batch.PathOf(entry);
-        if (!IsInQuarantine(batch, entry)) return "It's no longer in the quarantine folder.";
+        if (!IsStored(stored, entry)) return "It's no longer in the quarantine folder or its location can't be verified.";
 
-        // Same rule as every other move: never move a link, or a folder with a link inside.
-        if (FastDirectory.GetAttributes(stored, out _) is not { } a) return "It can't be read.";
-        if (FileAttributeFlags.IsReparsePoint(a)) return "It's a junction or symbolic link now. Move it by hand.";
-        if (entry.IsDirectory && FolderMeasure.Measure(stored, CancellationToken.None).FirstReparsePoint is { } link)
-            return $"It contains a junction or symbolic link now ({link}). Move it by hand.";
-        return null;
+        try
+        {
+            long size;
+            if (entry.IsDirectory)
+            {
+                var stats = FolderMeasure.Measure(stored, CancellationToken.None);
+                if (stats.MoveRefusal is { } refusal) return refusal;
+                size = stats.TotalBytes;
+            }
+            else size = new FileInfo(stored).Length;
+
+            return size == entry.SizeBytes ? null : "Its size differs from the quarantine record. Check it by hand.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OverflowException)
+        {
+            return $"Couldn't check the quarantined item: {ex.Message}";
+        }
     }
 
-    private static void Finish(QuarantineBatch batch, QuarantineEntry entry, QuarantineState state)
+    private void Finish(QuarantineBatch batch, QuarantineEntry entry, QuarantineState state)
     {
-        entry.SetState(state);
-        batch.Record(entry);
+        batch.RecordCompletedMove(entry, state, _log);
         batch.RemoveEmptySlot(entry);
     }
 
     /// <summary>The original path, or "name (restored).ext", "name (restored 2).ext"… when something already exists there.</summary>
     internal static string FreeName(string original, bool isDirectory)
     {
-        if (FastDirectory.Exists(original) == false) return original;
+        if (IsAvailable(original)) return original;
         string folder = Path.GetDirectoryName(original)!;
         string name = isDirectory ? Path.GetFileName(original) : Path.GetFileNameWithoutExtension(original);
         string extension = isDirectory ? "" : Path.GetExtension(original);
         for (int n = 1; ; n++)
         {
             string candidate = Path.Join(folder, $"{name} (restored{(n == 1 ? "" : $" {n}")}){extension}");
-            if (FastDirectory.Exists(candidate) == false) return candidate;
+            if (IsAvailable(candidate)) return candidate;
         }
+
+        static bool IsAvailable(string path) => !(FastDirectory.Exists(path) ??
+            throw new IOException($"Can't verify whether the restore destination exists: {path}"));
     }
 }

@@ -20,7 +20,7 @@ public sealed class TempAndOldFileScanner : IScanner
         for (int i = 0; i < tempRoots.Count; i++)
         {
             ctx.Status.SetPhaseProgress(0.3 * i / Math.Max(1, tempRoots.Count));
-            ScanTempRoot(ctx, tempRoots[i]);
+            if (ctx.CanScanRoot(tempRoots[i])) ScanTempRoot(ctx, tempRoots[i]);
         }
 
         ctx.Status.SetPhaseProgress(0.3);
@@ -97,9 +97,7 @@ public sealed class TempAndOldFileScanner : IScanner
         });
 
         // Cheap reasons to leave the folder alone first; the in-use check opens files, so it runs last.
-        if (stats.FirstReparsePoint is not null) { ctx.Skips.Add(e.FullPath, $"Contains a link, so it's left alone: {stats.FirstReparsePoint}"); return; }
-        if (!stats.IsFullyReadable) { ctx.Skips.Add(e.FullPath, $"Not everything inside can be read: {stats.FirstUnreadable ?? "too many files"}"); return; }
-        if (stats.FirstCloudItem is not null) { ctx.Skips.Add(e.FullPath, $"Contains cloud files: {stats.FirstCloudItem}"); return; }
+        if (stats.MoveRefusal is { } reason) { ctx.Skips.Add(e.FullPath, reason); return; }
         if (stats.NewestChangeUtc >= threshold) return; // something inside changed recently
 
         foreach (string file in filesToCheck)
@@ -151,6 +149,7 @@ public sealed class TempAndOldFileScanner : IScanner
 
         for (int r = 0; r < roots.Count; r++)
         {
+            if (!ctx.CanScanRoot(roots[r])) continue;
             var stack = new Stack<string>();
             stack.Push(roots[r]);
             while (stack.Count > 0)
@@ -167,6 +166,7 @@ public sealed class TempAndOldFileScanner : IScanner
 
                 foreach (var e in buffer)
                 {
+                    ctx.Token.ThrowIfCancellationRequested();
                     ctx.Status.AddScanned();
                     if (e.IsDirectory)
                     {

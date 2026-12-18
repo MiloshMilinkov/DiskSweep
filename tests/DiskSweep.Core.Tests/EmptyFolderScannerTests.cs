@@ -37,6 +37,20 @@ public class EmptyFolderScannerTests : IDisposable
     }
 
     [Fact]
+    public void Explicit_roots_are_checked_before_enumeration()
+    {
+        string target = _tree.Dir("target");
+        TempTree.Age(_tree.Dir(@"target\empty"), 30);
+        string junction = _tree.Junction("link", target);
+        var ctx = Context(Path.GetPathRoot(_tree.Root)!);
+        new EmptyFolderScanner().ScanTree(ctx, junction);
+
+        Assert.Equal(0, ctx.Status.EntriesScanned);
+        Assert.Empty(ctx.Items);
+        Assert.Equal(1, ctx.Skips.Total);
+    }
+
+    [Fact]
     public void Reports_only_top_most_empty_folders_and_respects_every_exception()
     {
         string a = _tree.Dir(@"a\b\c");                       // nested empties → report "a" only
@@ -64,6 +78,23 @@ public class EmptyFolderScannerTests : IDisposable
         Assert.Equal(RiskLevel.Review, reported["hidden"].Risk);
         Assert.DoesNotContain(ctx.Items, i => i.Path.Contains(@"\h\link", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(ctx.Skips.Snapshot(), s => s.Path.EndsWith(@"h\link", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Deepest_hidden_folder_and_newest_time_are_carried_to_the_top()
+    {
+        string child = _tree.Dir(@"outer\inner\hidden");
+        File.SetAttributes(child, FileAttributes.Directory | FileAttributes.Hidden);
+        TempTree.Age(child, 10);
+        TempTree.Age(_tree.Dir(@"outer\inner"), 20);
+        TempTree.Age(_tree.Dir("outer"), 30);
+        var ctx = Context(Path.GetPathRoot(_tree.Root)!);
+        new EmptyFolderScanner().ScanTree(ctx, _tree.Root);
+
+        var item = Assert.Single(ctx.Items);
+        Assert.Equal(RiskLevel.Review, item.Risk);
+        Assert.Equal(Directory.GetLastWriteTimeUtc(child), item.LastModifiedUtc);
+        Assert.Equal("Empty folder tree (3 folders)", item.Reason);
     }
 
     [Fact]

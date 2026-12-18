@@ -86,7 +86,8 @@ public sealed class CleanupService
                 status.SetPhaseProgress((double)i / items.Count);
             }
 
-            var outcome = CleanOne(item, destination);
+            var outcome = CleanOne(item, destination, token);
+            if (token.IsCancellationRequested && outcome.Status == CleanupStatus.Skipped) cancelled = true;
             outcomes.Add(outcome);
             status?.AddScanned();
             _log.Info($"Cleanup {outcome.Status.ToString().ToUpperInvariant()}: {item.Path} | {outcome.Detail}");
@@ -104,12 +105,16 @@ public sealed class CleanupService
     /// Runs every check that happens right before a move, without moving anything, so a caller can show the
     /// same refusals the move would give. Never throws.
     /// </summary>
-    public PreflightResult Preflight(ScanItem item)
+    public PreflightResult Preflight(ScanItem item, CancellationToken token = default)
     {
         try
         {
-            string? why = CheckBeforeMove(item, out _, out long size);
+            string? why = CheckBeforeMove(item, out _, out long size, token);
             return new PreflightResult(why, why is null ? size : 0);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return new PreflightResult("The check was cancelled.", 0);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -119,11 +124,15 @@ public sealed class CleanupService
     }
 
     /// <summary>One item; never throws, so a single odd item can't stop the rest of the run or lose its results.</summary>
-    private CleanupOutcome CleanOne(ScanItem item, CleanupDestination destination)
+    private CleanupOutcome CleanOne(ScanItem item, CleanupDestination destination, CancellationToken token)
     {
         try
         {
-            return CleanOneUnguarded(item, destination);
+            return CleanOneUnguarded(item, destination, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return new CleanupOutcome(item, CleanupStatus.Skipped, "Cleanup was stopped before this item.");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -132,9 +141,10 @@ public sealed class CleanupService
         }
     }
 
-    private CleanupOutcome CleanOneUnguarded(ScanItem item, CleanupDestination destination)
+    private CleanupOutcome CleanOneUnguarded(ScanItem item, CleanupDestination destination, CancellationToken token)
     {
-        string? why = CheckBeforeMove(item, out string path, out long size);
+        string? why = CheckBeforeMove(item, out string path, out long size, token);
+        token.ThrowIfCancellationRequested();
         if (why is not null) return new CleanupOutcome(item, CleanupStatus.Skipped, why);
 
         if (destination == CleanupDestination.Quarantine) return MoveToQuarantine(item, path, size);
@@ -163,13 +173,12 @@ public sealed class CleanupService
         }
 
         string target = batch.PathOf(entry);
+        if (target.Length == 0)
+            return new CleanupOutcome(item, CleanupStatus.Failed, "The quarantine slot has changed. Nothing moved.");
         try
         {
             // Same drive, so this is a rename: all-or-nothing, nothing is copied.
             FileMoves.Move(path, target, entry.IsDirectory);
-            entry.SetState(QuarantineState.Quarantined);
-            batch.Record(entry);
-            return new CleanupOutcome(item, CleanupStatus.Moved, $"Moved to quarantine: {target}", size);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -182,15 +191,20 @@ public sealed class CleanupService
             batch.RemoveEmptySlot(entry);
             return new CleanupOutcome(item, CleanupStatus.Failed, $"Couldn't move it (it may be in use): {ex.Message}");
         }
+
+        // The rename committed. Leave the durable Pending line recoverable if the next append fails.
+        batch.RecordCompletedMove(entry, QuarantineState.Quarantined, _log);
+        return new CleanupOutcome(item, CleanupStatus.Moved, $"Moved to quarantine: {target}", size);
     }
 
     /// <summary>
     /// The last line of defence before anything moves. Returns why the item must stay put, or null when it may move.
     /// </summary>
-    internal string? CheckBeforeMove(ScanItem item, out string path, out long size)
+    internal string? CheckBeforeMove(ScanItem item, out string path, out long size, CancellationToken token = default)
     {
         path = item.Path;
         size = 0;
+        token.ThrowIfCancellationRequested();
 
         if (item.Kind is not (ItemKind.File or ItemKind.Folder))
             return "Only files and folders are moved; programs are removed with their own uninstaller.";
@@ -209,7 +223,7 @@ public sealed class CleanupService
         if (!isDirectory)
         {
             var info = new FileInfo(path);
-            if (info.LastWriteTimeUtc > scanned + TimeTolerance || (item.SizeBytes is { } scannedSize && info.Length != scannedSize))
+            if (info.LastWriteTimeUtc > scanned + TimeTolerance || info.Length != item.SizeBytes)
                 return "It changed since the scan. Scan again to re-check it.";
             var state = FileLockProbe.Probe(path);
             if (state != LockState.Free) return FileLockProbe.Describe(state) + ".";
@@ -218,14 +232,18 @@ public sealed class CleanupService
         }
 
         // Folders: walk everything inside again, never following links.
-        var stats = FolderMeasure.Measure(path, CancellationToken.None);
-        if (stats.FirstReparsePoint is not null) return $"It contains a junction, symbolic link or other reparse point: {stats.FirstReparsePoint}";
-        if (stats.FirstCloudItem is not null) return $"It contains cloud files: {stats.FirstCloudItem}";
-        if (stats.FirstUnreadable is not null) return $"Not everything inside can be read: {stats.FirstUnreadable}";
-        if (stats.Truncated) return "It's too large to re-check completely.";
+        string? inUse = null;
+        var stats = FolderMeasure.Measure(path, token, onFile: file =>
+        {
+            if (inUse is not null) return;
+            var state = FileLockProbe.Probe(file);
+            if (state != LockState.Free) inUse = $"{FileLockProbe.Describe(state)}: {file}";
+        });
+        if (stats.MoveRefusal is { } refusal) return refusal;
         if (item.Category == ScanCategory.EmptyFolders && stats.FileCount > 0) return "It's no longer empty.";
-
-        if (stats.NewestChangeUtc > scanned + TimeTolerance) return "Something inside changed since the scan. Scan again to re-check it.";
+        if (stats.TotalBytes != item.SizeBytes || stats.NewestChangeUtc > scanned + TimeTolerance)
+            return "Something inside changed since the scan. Scan again to re-check it.";
+        if (inUse is not null) return inUse;
 
         size = stats.TotalBytes;
         return null;

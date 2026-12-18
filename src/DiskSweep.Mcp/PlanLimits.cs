@@ -36,7 +36,7 @@ public static class PlanItemRule
             item.ReportOnlyReason ?? "Report only: DiskSweep shows it but never removes it.",
         { Kind: not (ItemKind.File or ItemKind.Folder) } =>
             "Only files and folders can go in a plan.",
-        { Risk: RiskLevel.Risky } =>
+        { Risk: not (RiskLevel.Safe or RiskLevel.Review) } =>
             "Risky items need a person to look at them one at a time in the DiskSweep app. The MCP server never plans them.",
         _ => null,
     };

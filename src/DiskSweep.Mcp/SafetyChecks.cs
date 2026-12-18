@@ -61,7 +61,10 @@ internal static class SafetyChecks
             }
 
             var preflight = session.Env.NewCleanupService(guard).Preflight(item);
-            checks.Add(new(GuardChecks[2], preflight.CanMove, preflight.Refusal ??
+            bool overLimit = preflight.SizeBytes > session.Env.Limits.MaxBytes;
+            checks.Add(new(GuardChecks[2], preflight.CanMove && !overLimit, overLimit
+                ? $"Over the plan limit of {PathUtil.FormatBytes(session.Env.Limits.MaxBytes)}."
+                : preflight.Refusal ??
                 $"Unchanged since the scan, not in use, nothing inside is a link or unreadable ({PathUtil.FormatBytes(preflight.SizeBytes)} now)."));
         }
 

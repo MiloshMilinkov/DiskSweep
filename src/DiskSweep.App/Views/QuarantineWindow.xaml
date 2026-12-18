@@ -7,6 +7,15 @@
         FontFamily="{StaticResource TextFont}" FontSize="13"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
     <Grid Margin="24,20,24,18">
+        <Grid.Style>
+            <Style TargetType="Grid">
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                        <Setter Property="IsEnabled" Value="False" />
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+        </Grid.Style>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -44,14 +53,16 @@
             </Grid>
         </Border>
 
-        <DockPanel Grid.Row="2" Margin="0,14,0,0">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+        <StackPanel Grid.Row="2" Margin="0,14,0,0">
+            <ScrollViewer MaxHeight="100" VerticalScrollBarVisibility="Auto" Margin="0,0,0,10">
+                <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            </ScrollViewer>
+            <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
                 <Button Content="Open folder" Style="{StaticResource QuietButton}" Command="{Binding OpenFolderCommand}" Margin="0,0,8,0" />
                 <Button Content="Move to Recycle Bin" Style="{StaticResource SecondaryButton}" Command="{Binding RecycleSelectedCommand}" Margin="0,0,8,0" />
                 <Button Content="Restore selected" Style="{StaticResource PrimaryButton}" Command="{Binding RestoreSelectedCommand}" Margin="0,0,8,0" />
                 <Button Content="Close" Style="{StaticResource SecondaryButton}" IsCancel="True" Click="OnClose" />
             </StackPanel>
-            <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,16,0" />
-        </DockPanel>
+        </StackPanel>
     </Grid>
 </Window>
